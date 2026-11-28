@@ -23,6 +23,14 @@ from portfolio_mcp.service import PortfolioService  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / "pie.html"
 SLOTS = 8  # categorical slots defined in CSS (fixed order, never cycled)
+# Cash earmarked for buying dips: each entry becomes its own slice and is taken out of Cash, in this order.
+POD1 = "Pod 1 → Buy the Dipper"  # group label for every dip-pod slice (dip buys, tactical cash, resting orders)
+SHORT = {"Tactical buy-the-dip cash": "Tactical cash · S&P 500",
+         "Tactical buy-the-dip cash (Nasdaq)": "Tactical cash · Nasdaq 100"}
+TACTICAL_CASH = {
+    "Tactical buy-the-dip cash": 500.0,
+    "Tactical buy-the-dip cash (Nasdaq)": 500.0,
+}
 
 
 def entities(svc: PortfolioService) -> tuple[list[dict], str]:
@@ -53,12 +61,52 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
     manual = svc.config.manual
     ibkr_cash = cash
     cash += sum(m.current_value for m in manual)
+    spent: dict[str, float] = {}  # tactical bucket -> cost of manual positions it paid for
+    pod1: list[dict] = []  # Pod 1 slices, appended after Cash so the group sits together
+    for m in manual:
+        for mp in m.positions:
+            cash -= mp.cost
+            spent[mp.pod] = spent.get(mp.pod, 0.0) + mp.cost
+            (pod1 if mp.pod else out).append({"name": f"{mp.symbol} ({'dip buys' if mp.pod else m.label})", "kind": "MANUAL_POS",
+                        "group": POD1 if mp.pod else None,
+                        "value": mp.cost, "invested": mp.cost, "account": m.label,
+                        "detail": f"{mp.name} · {mp.qty:g} @ {mp.price:,.2f} · opened {mp.opened} · manual entry at entry price"})
     labels = [a.label for a in sorted(accts, key=lambda a: a.label)] + [m.label for m in manual]
     detail = f"IBKR ${ibkr_cash:,.2f}" + "".join(
         f" + {'Capital.com' if m.label == 'capital.com' else m.title} ${m.current_value:,.2f} (manual, {m.as_of})"
         for m in manual)
-    out.append({"name": "Cash", "kind": "CASH", "value": cash, "invested": cash, "account": ", ".join(labels),
-                "detail": detail, "manual": [(m.label, m.as_of) for m in manual]})
+    buckets, left = [], max(cash, 0.0)
+    for name, amount in TACTICAL_CASH.items():  # never earmark more cash than exists
+        take = min(max(amount - spent.get(name, 0.0), 0.0), left)  # what the pod has not spent yet
+        left -= take
+        if take > 0:
+            buckets.append((name, take))
+    # Resting dip limit orders (dipper_pods.json): cash committed to an order, shown as its own slice and taken
+    # out of the pod's tactical bucket.
+    resting, rest_lines = 0.0, []
+    pods_file = Path(__file__).resolve().parent / "dipper_pods.json"
+    if pods_file.exists():
+        for pod in json.loads(pods_file.read_text()).get("pods", []):
+            amt = sum(o["usd"] for o in pod.get("resting", []))
+            for i, (bname, bval) in enumerate(buckets):
+                if bname == pod.get("bucket"):
+                    take = min(amt, bval)
+                    buckets[i] = (bname, bval - take)
+                    resting += take
+            rest_lines += [f"{o['symbol']} L{o['level']} ${o['usd']:,.2f} @ {o['price']:,.2f}" for o in pod.get("resting", [])]
+    rest = cash - sum(v for _, v in buckets) - resting
+    pos_cost = sum(spent.values())
+    out.append({"name": "Cash", "kind": "CASH", "value": rest, "invested": rest, "account": ", ".join(labels),
+                "detail": detail + (f" − ${pos_cost:,.2f} in manual positions" if pos_cost else "")
+                + f" − ${sum(v for _, v in buckets) + resting:,.2f} set aside for buying dips",
+                "manual": [(m.label, m.as_of) for m in manual]})
+    out += pod1
+    for name, take in buckets:
+        out.append({"name": SHORT.get(name, name), "kind": "CASH", "value": take, "invested": take, "group": POD1,
+                    "account": "earmarked from cash", "detail": f"${take:,.2f} kept aside to buy dips"})
+    if resting > 0:
+        out.append({"name": "Resting limit orders", "kind": "CASH", "value": resting, "invested": resting,
+                    "group": POD1, "account": "capital.com", "detail": "; ".join(rest_lines)})
     if len(out) > SLOTS:  # fold the tail rather than inventing a 9th hue
         tail = out[SLOTS - 1:]
         out = out[:SLOTS - 1] + [{"name": "Other", "kind": "MIXED", "account": "",
@@ -72,7 +120,7 @@ def pie_svg(parts: list[dict], key: str, label: str) -> str:
     total = sum(p[key] for p in parts)
     cx, cy, r = 260, 220, 150
     ang = -math.pi / 2
-    paths, labels = [], []
+    paths, labels, grp = [], [], {}
     for i, p in enumerate(parts):
         v = p[key]
         if v <= 0:
@@ -82,11 +130,14 @@ def pie_svg(parts: list[dict], key: str, label: str) -> str:
         ang = a1
         x0, y0, x1, y1 = cx + r * math.cos(a0), cy + r * math.sin(a0), cx + r * math.cos(a1), cy + r * math.sin(a1)
         mid = (a0 + a1) / 2
+        if p.get("group"):
+            g = grp.setdefault(p["group"], [a0, a1, 0.0])
+            g[1], g[2] = a1, g[2] + v
         slot = f"var(--series-{i + 1})"
         extra = ""
-        if p["kind"] not in ("CASH", "MANUAL"):
+        if p["kind"] not in ("CASH", "MANUAL", "MANUAL_POS"):
             extra = (f" · invested ${p['invested']:,.2f}" if key == "value" else f" · now worth ${p['value']:,.2f}")
-        tip = json.dumps({"name": p["name"], "value": f"${v:,.2f}", "share": f"{share * 100:.1f}%",
+        tip = json.dumps({"name": (f"{p['group']} · " if p.get("group") else "") + p["name"], "value": f"${v:,.2f}", "share": f"{share * 100:.1f}%",
                           "detail": f"{p['account']} · {p['detail']}{extra}", "what": label})
         if share > 0.9999:  # a single slice is a full circle
             shape = f'<circle cx="{cx}" cy="{cy}" r="{r}"'
@@ -95,28 +146,58 @@ def pie_svg(parts: list[dict], key: str, label: str) -> str:
                      f'{x1:.2f},{y1:.2f} Z"')
         paths.append(f'{shape} class="slice" fill="{slot}" tabindex="0" role="img" '
                      f'aria-label="{e(p["name"])}: ${v:,.2f}, {share * 100:.1f}%" data-tip=\'{e(tip)}\'/>')
-        lx, ly = cx + (r + 32) * math.cos(mid), cy + (r + 32) * math.sin(mid)
-        sx, sy = cx + (r + 6) * math.cos(mid), cy + (r + 6) * math.sin(mid)
-        ex, ey = cx + (r + 24) * math.cos(mid), cy + (r + 24) * math.sin(mid)
-        anchor = "start" if math.cos(mid) >= 0 else "end"
-        labels.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" class="leader"/>'
-                      f'<text x="{lx:.1f}" y="{ly - 6:.1f}" text-anchor="{anchor}" class="lab">{e(p["name"])}</text>'
-                      f'<text x="{lx:.1f}" y="{ly + 12:.1f}" text-anchor="{anchor}" class="val">'
-                      f'{share * 100:.1f}% · ${v:,.0f}</text>')
-    return (f'<svg class="pie" viewBox="-30 0 580 440" role="group" aria-label="Pie chart: {e(label)}">'
-            f'{"".join(paths)}{"".join(labels)}</svg>')
+        labels.append({"mid": mid, "right": math.cos(mid) >= 0, "y": cy + (r + 32) * math.sin(mid),
+                       "name": p["name"], "val": f"{share * 100:.1f}% · ${v:,.0f}"})
+    # Keep labels on each side at least GAP apart (small neighbouring slices otherwise collide), then place
+    # each one just outside the circle at its new height, with a leader from its slice.
+    gap, lr, out = 38, r + 32, []
+    for right in (True, False):
+        side = sorted((lb for lb in labels if lb["right"] == right), key=lambda lb: lb["y"])
+        for a, b in zip(side, side[1:]):
+            b["y"] = max(b["y"], a["y"] + gap)
+        overflow = (side[-1]["y"] - (cy + lr)) if side else 0
+        if overflow > 0:  # pushed past the bottom: shift the stack back up
+            for lb in side:
+                lb["y"] -= overflow
+            for a, b in zip(reversed(side[1:]), reversed(side[:-1])):
+                b["y"] = min(b["y"], a["y"] - gap)
+        for lb in side:
+            dy = lb["y"] - cy
+            dx = math.sqrt(max(lr * lr - dy * dy, 0.0))
+            lx = cx + dx if right else cx - dx
+            sx, sy = cx + (r + 6) * math.cos(lb["mid"]), cy + (r + 6) * math.sin(lb["mid"])
+            anchor = "start" if right else "end"
+            out.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{lx + (-4 if right else 4):.1f}" y2="{lb["y"]:.1f}" class="leader"/>'
+                       f'<text x="{lx:.1f}" y="{lb["y"] - 6:.1f}" text-anchor="{anchor}" class="lab">{e(lb["name"])}</text>'
+                       f'<text x="{lx:.1f}" y="{lb["y"] + 12:.1f}" text-anchor="{anchor}" class="val">{lb["val"]}</text>')
+    for name, (a0, a1, v) in grp.items():  # thick band just outside the group's slices, labelled inside the pie
+        br = r + 12
+        x0, y0, x1, y1 = cx + br * math.cos(a0), cy + br * math.sin(a0), cx + br * math.cos(a1), cy + br * math.sin(a1)
+        out.append(f'<path d="M{x0:.2f},{y0:.2f} A{br},{br} 0 {1 if a1 - a0 > math.pi else 0} 1 {x1:.2f},{y1:.2f}" '
+                   f'class="grp"><title>{e(name)}: ${v:,.2f}</title></path>')
+    note = "".join(f'<text x="{cx}" y="{cy + r + 70}" text-anchor="middle" class="gnote">▬ {e(n)} · ${g[2]:,.2f} '
+                   f'({g[2] / total * 100:.1f}%)</text>' for n, g in grp.items())
+    return (f'<svg class="pie" viewBox="-30 0 580 460" role="group" aria-label="Pie chart: {e(label)}">'
+            f'{"".join(paths)}{"".join(out)}{note}</svg>')
 
 
 def render(parts: list[dict], as_of: str) -> str:
     e = html.escape
     tv, ti = sum(p["value"] for p in parts), sum(p["invested"] for p in parts)
-    legend = "".join(f'<li><span class="sw" style="background:var(--series-{i + 1})"></span>{e(p["name"])}</li>'
-                     for i, p in enumerate(parts))
-    rows = "".join(
-        f'<tr><td><span class="sw" style="background:var(--series-{i + 1})"></span>{e(p["name"])}</td>'
-        f'<td>{e(p["account"])}</td><td class="n">${p["value"]:,.2f}</td><td class="n">{p["value"] / tv * 100:.1f}%</td>'
-        f'<td class="n">${p["invested"]:,.2f}</td><td class="n">{p["invested"] / ti * 100:.1f}%</td></tr>'
-        for i, p in enumerate(parts))
+    legend, rows, seen = "", "", set()
+    for i, p in enumerate(parts):
+        g = p.get("group")
+        if g and g not in seen:  # group header: legend label and a subtotal row in the table
+            seen.add(g)
+            gv = sum(q["value"] for q in parts if q.get("group") == g)
+            gi = sum(q["invested"] for q in parts if q.get("group") == g)
+            legend += f'<li class="lg">{e(g)}:</li>'
+            rows += (f'<tr class="gh"><td>{e(g)}</td><td></td><td class="n">${gv:,.2f}</td><td class="n">{gv / tv * 100:.1f}%</td>'
+                     f'<td class="n">${gi:,.2f}</td><td class="n">{gi / ti * 100:.1f}%</td></tr>')
+        legend += f'<li><span class="sw" style="background:var(--series-{i + 1})"></span>{e(p["name"])}</li>'
+        rows += (f'<tr{" class=gi" if g else ""}><td><span class="sw" style="background:var(--series-{i + 1})"></span>{e(p["name"])}</td>'
+                 f'<td>{e(p["account"])}</td><td class="n">${p["value"]:,.2f}</td><td class="n">{p["value"] / tv * 100:.1f}%</td>'
+                 f'<td class="n">${p["invested"]:,.2f}</td><td class="n">{p["invested"] / ti * 100:.1f}%</td></tr>')
     rows += (f'<tr class="tot"><td>Total</td><td></td><td class="n">${tv:,.2f}</td><td class="n">100.0%</td>'
              f'<td class="n">${ti:,.2f}</td><td class="n">100.0%</td></tr>')
     manual = [m for p in parts for m in p.get("manual", [])]
@@ -166,6 +247,10 @@ td,th{{text-align:left;padding:6px 8px;border-bottom:1px solid var(--grid)}}
 th{{font-weight:500;color:var(--text-secondary)}}
 td.n,th.n{{text-align:right;font-variant-numeric:tabular-nums}}
 tr.tot td{{font-weight:600;border-bottom:0}}
+tr.gh td{{font-weight:600}} tr.gi td:first-child{{padding-left:26px}}
+.legend .lg{{font-weight:600;color:var(--text-primary);margin-left:8px}}
+.grp{{fill:none;stroke:var(--text-primary);stroke-width:4;stroke-linecap:round}}
+.gnote{{font-size:13px;font-weight:600;fill:var(--text-primary)}}
 </style></head>
 <body><div class="viz-root"><div class="wrap">
 <h1>Portfolio allocation</h1>
@@ -206,11 +291,11 @@ def main() -> int:
     OUT.write_text(render(parts, as_of), encoding="utf-8")
     tv, ti = sum(p["value"] for p in parts), sum(p["invested"] for p in parts)
     print(f"Wrote {OUT}  (IBKR as of {as_of})")
-    print(f"  {'':<14}{'current value':>16}{'share':>8}{'money put in':>16}{'share':>8}")
+    print(f"  {'':<33}{'current value':>16}{'share':>8}{'money put in':>16}{'share':>8}")
     for p in parts:
-        print(f"  {p['name']:<14}{p['value']:>16,.2f}{p['value'] / tv * 100:>7.1f}%{p['invested']:>16,.2f}"
+        print(f"  {(p.get('group') or '')[:6]:<7}{p['name']:<26}{p['value']:>16,.2f}{p['value'] / tv * 100:>7.1f}%{p['invested']:>16,.2f}"
               f"{p['invested'] / ti * 100:>7.1f}%")
-    print(f"  {'Total':<14}{tv:>16,.2f}{'':>8}{ti:>16,.2f}")
+    print(f"  {'Total':<33}{tv:>16,.2f}{'':>8}{ti:>16,.2f}")
     if "--no-open" not in sys.argv and sys.platform == "darwin":
         subprocess.run(["open", str(OUT)], check=False)
     return 0

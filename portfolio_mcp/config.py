@@ -20,6 +20,22 @@ class AccountConfig:
 
 
 @dataclass(frozen=True)
+class ManualPosition:
+    """An open position typed in by hand (e.g. a Capital.com CFD), valued at its entry price."""
+
+    symbol: str
+    name: str
+    qty: float
+    price: float
+    opened: str
+    pod: str = ""  # tactical-cash bucket in pie.py that paid for it, if any
+
+    @property
+    def cost(self) -> float:
+        return self.qty * self.price
+
+
+@dataclass(frozen=True)
 class ManualAccount:
     """An account with no broker feed (e.g. Capital.com): balances typed in by hand, never reconciled."""
 
@@ -30,6 +46,7 @@ class ManualAccount:
     as_of: str
     currency: str = "USD"
     note: str = ""
+    positions: tuple[ManualPosition, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,9 +99,13 @@ def load_manual(path: Path, base: str = "USD") -> tuple[ManualAccount, ...]:
             m = ManualAccount(label=str(a["label"]), title=str(a.get("title") or a["label"]).upper(),
                               deposited=float(a["deposited"]), current_value=float(a["current_value"]),
                               as_of=str(a["as_of"]), currency=str(a.get("currency") or base).upper(),
-                              note=str(a.get("note") or ""))
+                              note=str(a.get("note") or ""),
+                              positions=tuple(ManualPosition(symbol=str(p["symbol"]), name=str(p.get("name") or p["symbol"]),
+                                                             qty=float(p["qty"]), price=float(p["price"]),
+                                                             opened=str(p["opened"]), pod=str(p.get("pod") or ""))
+                                              for p in a.get("positions") or ()))
         except (KeyError, TypeError, ValueError) as e:
-            raise ValueError(f"{path.name} entry {i}: needs label, deposited, current_value, as_of ({e})") from None
+            raise ValueError(f"{path.name} entry {i}: needs label, deposited, current_value, as_of; each position needs symbol, qty, price, opened ({e})") from None
         if m.currency != base:
             raise ValueError(f"{path.name} {m.label}: currency {m.currency} != BASE_CURRENCY {base} (convert it first)")
         out.append(m)

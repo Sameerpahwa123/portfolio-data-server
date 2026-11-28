@@ -144,6 +144,46 @@ def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
             f'<p class="note">as of {html.escape(m.history_to or "—")} · avg cost includes commissions, so it is your break-even price</p></div>')
 
 
+POD1 = "Pod 1 → Buy the Dipper"
+PODS_FILE = PROJECT_ROOT / "dipper_pods.json"
+
+
+def manual_positions_block(m: AccountMetrics) -> str:
+    """Positions typed into manual_accounts.json, at entry price (no live feed for a manual account). Dip-pod
+    positions are shown with the pods' tactical cash and resting limit orders as Pod 1 → Buy the Dipper."""
+    if not m.positions:
+        return ""
+    import json
+    e = html.escape
+    pods = json.loads(PODS_FILE.read_text()).get("pods", []) if PODS_FILE.exists() else []
+    buckets = {p.get("bucket"): p for p in pods}
+    row = lambda label, v: f'<div class="r"><span class="l">{e(label)}</span><span class="n">{money(v)}</span></div>'  # noqa: E731
+    dip = [p for p in m.positions if p.get("pod") in buckets]
+    other = [p for p in m.positions if p not in dip]
+    out = ""
+    if dip:
+        rows, total = "", 0.0
+        for p in dip:
+            rows += row(f'{p["symbol"]} dip buys · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}', p["cost"])
+            total += p["cost"]
+        for pod in pods:
+            spent = sum(p["cost"] for p in dip if p.get("pod") == pod.get("bucket"))
+            rest = sum(o["usd"] for o in pod.get("resting", []))
+            for o in pod.get("resting", []):
+                rows += row(f'Resting limit · {o["symbol"]} L{o["level"]} @ {o["price"]:,.2f}', o["usd"])
+            cash = max(pod.get("size", 0.0) - spent - rest, 0.0)
+            rows += row(f'Tactical cash · {pod.get("name", "").replace(" dip pod", "")}', cash)
+            total += rest + cash
+        out += (f'<div class="m"><div class="l">{e(POD1)}</div><div class="n">{money(total)}</div>'
+                f'<div class="b">{rows}</div><p class="note">dip buys at entry price · tactical cash and resting orders are '
+                f'part of the cash balance · state from dipper_pods.json</p></div>')
+    if other:
+        rows = "".join(row(f'{p["name"]} · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}', p["cost"]) for p in other)
+        out += (f'<div class="m"><div class="l">Open positions</div><div class="n">{money(sum(p["cost"] for p in other))}</div>'
+                f'<div class="b">{rows}</div><p class="note">typed in by hand, valued at entry price</p></div>')
+    return out
+
+
 def section(title: str, m: AccountMetrics | None) -> str:
     e = html.escape
     if m is None:
@@ -156,6 +196,7 @@ def section(title: str, m: AccountMetrics | None) -> str:
                 f'<div class="m"><div class="l">Current value</div><div class="n">{money(m.current_value)}</div></div>'
                 f'<div class="m"><div class="l">Net P&amp;L</div><div class="n">{money(m.net_pnl, True)}</div>'
                 f'<div class="n p">{pct(m.net_pct)}</div><div class="b">{rows}</div></div>'
+                f'{manual_positions_block(m)}'
                 f'<div class="m"><div class="l">Cumulative fees paid</div><div class="n">—</div>'
                 f'<p class="note">not available for a manual entry (already inside the realized loss)</p></div>'
                 f'<footer>Manual entry · balance as of {e(m.nav_date or "—")} · not reconciled with broker data'
