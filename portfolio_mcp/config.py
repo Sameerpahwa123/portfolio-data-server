@@ -21,7 +21,8 @@ class AccountConfig:
 
 @dataclass(frozen=True)
 class ManualPosition:
-    """An open position typed in by hand (e.g. a Capital.com CFD), valued at its entry price."""
+    """An open position typed in by hand (e.g. a Capital.com CFD). Valued at `mark` (a price typed in by hand,
+    as of `mark_as_of`) when given, otherwise at its entry price."""
 
     symbol: str
     name: str
@@ -29,10 +30,20 @@ class ManualPosition:
     price: float
     opened: str
     pod: str = ""  # tactical-cash bucket in pie.py that paid for it, if any
+    mark: float | None = None  # latest price typed in by hand; None = value at entry price
+    mark_as_of: str = ""
 
     @property
     def cost(self) -> float:
         return self.qty * self.price
+
+    @property
+    def value(self) -> float:
+        return self.qty * (self.mark if self.mark is not None else self.price)
+
+    @property
+    def pnl(self) -> float:
+        return self.value - self.cost
 
 
 @dataclass(frozen=True)
@@ -102,7 +113,9 @@ def load_manual(path: Path, base: str = "USD") -> tuple[ManualAccount, ...]:
                               note=str(a.get("note") or ""),
                               positions=tuple(ManualPosition(symbol=str(p["symbol"]), name=str(p.get("name") or p["symbol"]),
                                                              qty=float(p["qty"]), price=float(p["price"]),
-                                                             opened=str(p["opened"]), pod=str(p.get("pod") or ""))
+                                                             opened=str(p["opened"]), pod=str(p.get("pod") or ""),
+                                                             mark=None if p.get("mark") is None else float(p["mark"]),
+                                                             mark_as_of=str(p.get("mark_as_of") or ""))
                                               for p in a.get("positions") or ()))
         except (KeyError, TypeError, ValueError) as e:
             raise ValueError(f"{path.name} entry {i}: needs label, deposited, current_value, as_of; each position needs symbol, qty, price, opened ({e})") from None

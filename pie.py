@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portfolio_mcp import analytics as an  # noqa: E402
+from portfolio_mcp import live  # noqa: E402
 from portfolio_mcp.config import load_config  # noqa: E402
 from portfolio_mcp.service import PortfolioService  # noqa: E402
 
@@ -37,6 +38,7 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
     """One entry per slice, in a fixed order (positions by value, Cash, manual accounts) so color follows entity."""
     positions: dict[str, dict] = {}
     cash = 0.0
+    prices = live.load()  # live prices incl. pre/after-hours, if fresh
     with closing(svc.db.connect()) as conn:
         accts = svc._accounts(conn, "all")
         as_of = max(a.history_to or "" for a in accts)
@@ -44,7 +46,8 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
             fx = an._fx(r)
             p = positions.setdefault(r["symbol"], {"name": r["symbol"], "kind": r["asset_category"], "value": 0.0,
                                                    "invested": 0.0, "qty": 0.0, "accounts": set()})
-            p["value"] += (r["position_value"] or 0) * fx
+            lp = live.live_price(r["symbol"], prices) if r["currency"] in (None, "USD") else None
+            p["value"] += (r["position"] or 0) * lp if lp is not None else (r["position_value"] or 0) * fx
             p["invested"] += (r["cost_basis_money"] or 0) * fx
             p["qty"] += r["position"] or 0
             p["accounts"].add(a.label)
@@ -69,8 +72,10 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
             spent[mp.pod] = spent.get(mp.pod, 0.0) + mp.cost
             (pod1 if mp.pod else out).append({"name": f"{mp.symbol} ({'dip buys' if mp.pod else m.label})", "kind": "MANUAL_POS",
                         "group": POD1 if mp.pod else None,
-                        "value": mp.cost, "invested": mp.cost, "account": m.label,
-                        "detail": f"{mp.name} · {mp.qty:g} @ {mp.price:,.2f} · opened {mp.opened} · manual entry at entry price"})
+                        "value": mp.value, "invested": mp.cost, "account": m.label,
+                        "detail": f"{mp.name} · {mp.qty:g} @ {mp.price:,.2f} · opened {mp.opened} · "
+                        + (f"now {mp.mark:,.2f} ({mp.mark_as_of}), {'+' if mp.pnl >= 0 else '-'}${abs(mp.pnl):,.2f}"
+                           if mp.mark is not None else "manual entry at entry price")})
     labels = [a.label for a in sorted(accts, key=lambda a: a.label)] + [m.label for m in manual]
     detail = f"IBKR ${ibkr_cash:,.2f}" + "".join(
         f" + {'Capital.com' if m.label == 'capital.com' else m.title} ${m.current_value:,.2f} (manual, {m.as_of})"
@@ -201,8 +206,9 @@ def render(parts: list[dict], as_of: str) -> str:
     rows += (f'<tr class="tot"><td>Total</td><td></td><td class="n">${tv:,.2f}</td><td class="n">100.0%</td>'
              f'<td class="n">${ti:,.2f}</td><td class="n">100.0%</td></tr>')
     manual = [m for p in parts for m in p.get("manual", [])]
-    sub = f"IBKR as of {as_of} (latest statement)" + "".join(
-        f" · {'Capital.com' if lbl == 'capital.com' else lbl} cash is a manual entry ({d}), not reconciled"
+    stamp = live.stamp()
+    sub = (f"IBKR shares and cash as of {as_of}, live prices: {stamp}" if stamp else f"IBKR as of {as_of} (latest statement)") + "".join(
+        f" · {'Capital.com' if lbl == 'capital.com' else lbl} cash synced from its API ({d}), not reconciled"
         for lbl, d in manual) + " · USD"
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

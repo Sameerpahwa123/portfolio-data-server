@@ -165,12 +165,17 @@ class AccountMetrics:
 
 
 def manual_metrics(acc: Any) -> AccountMetrics:
-    """Manual account (config.ManualAccount): no positions, so the whole net P&L is realized."""
+    """Manual account (config.ManualAccount). current_value in the file is the cash balance; open positions add
+    their unrealized P&L at the hand-typed mark (zero when there is no mark). Everything else counts as realized."""
     m = AccountMetrics(acc.label, acc.label, acc.currency, source="manual", note=acc.note,
                        nav_date=acc.as_of, deposited=acc.deposited, current_value=acc.current_value,
                        positions=[{"symbol": p.symbol, "name": p.name, "qty": p.qty, "price": p.price, "cost": p.cost,
-                                   "opened": p.opened, "pod": p.pod} for p in getattr(acc, "positions", ())])
-    m.net_pnl = m.realized = m.current_value - m.deposited
+                                   "opened": p.opened, "pod": p.pod, "mark": p.mark, "mark_as_of": p.mark_as_of,
+                                   "value": p.value, "pnl": p.pnl} for p in getattr(acc, "positions", ())])
+    m.realized = acc.current_value - acc.deposited
+    m.unrealized = sum(p.pnl for p in getattr(acc, "positions", ()))
+    m.current_value = acc.current_value + m.unrealized
+    m.net_pnl = m.current_value - m.deposited
     m.warnings.append("manual entry: not reconciled against broker data; fees and P&L split unavailable")
     return m
 

@@ -45,8 +45,8 @@ def dubai_time(iso: str | None) -> str:
 def breakdown(m: AccountMetrics) -> list[tuple[str, float]]:
     """Lines shown under NET P&L. Dividends is a gold line but is also shown elsewhere when nonzero, so the
     lines always add up to NET P&L; anything left over beyond TOLERANCE is shown as Unreconciled."""
-    if m.is_manual:  # no positions: everything is realized
-        return [("Realized P&L", m.realized)]
+    if m.is_manual:  # cash change is realized; open positions at the hand-typed mark are unrealized
+        return [("Realized P&L", m.realized)] + ([("Unrealized P&L", m.unrealized)] if round(m.unrealized * 100) else [])
     lines = [("Realized P&L", m.realized), ("Unrealized P&L", m.unrealized)]
     optional = [("Dividends", m.dividends, m.label == "gold"), ("Interest", m.interest, False),
                 ("Other fees", m.other_fees, False), ("Commission adjustments", m.commission_adjustments, False),
@@ -112,7 +112,16 @@ def total_block(metrics: list[AccountMetrics]) -> str:
     return (f'<section class="total" aria-label="Portfolio total"><div class="tg">{cells}</div>'
             f'<p class="note">{html.escape(names)} · {money(dep)} deposited · {money(sum(m.current_value for m in metrics))} '
             f'current value · all-in net P&amp;L incl. dividends, interest &amp; fees {money(net, True)} ({p(net)})</p>'
-            '</section>')
+            f'{live_note()}</section>')
+
+
+def live_note() -> str:
+    from datetime import datetime
+    from portfolio_mcp import live
+    s = live.stamp()
+    built = datetime.now(live.NY).astimezone().strftime("%d %b %H:%M:%S")
+    return (f'<p class="note">Built {built} (Dubai) · live prices: {html.escape(s)} · share counts and cash from the '
+            'latest IBKR statement</p>' if s else "")
 
 
 def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
@@ -141,11 +150,19 @@ def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
             + "".join(f'<td>{fn(p)}</td>' for p in chunk) + "</tr>" for name, fn in rows)
         tables.append(f'<table class="pt"><thead><tr><th></th>{head}</tr></thead><tbody>{body}</tbody></table>')
     return (f'<div class="m"><div class="l">Unrealized by holding</div>{"".join(tables)}'
-            f'<p class="note">as of {html.escape(m.history_to or "—")} · avg cost includes commissions, so it is your break-even price</p></div>')
+            f'<p class="note">{"live prices (see bottom)" if any(p.get("live") for p in m.positions) else "as of " + html.escape(m.history_to or "—")} · shares as of {html.escape(m.history_to or "—")} · avg cost includes commissions, so it is your break-even price</p></div>')
 
 
 POD1 = "Pod 1 → Buy the Dipper"
 PODS_FILE = PROJECT_ROOT / "dipper_pods.json"
+
+
+def mark_note(ps: list[dict]) -> str:
+    """'price typed in on <date>' when every position has a mark, else 'entry price'."""
+    dates = sorted({p.get("mark_as_of") or "?" for p in ps if p.get("mark") is not None})
+    if dates and all(p.get("mark") is not None for p in ps):
+        return "prices typed in on " + ", ".join(dates)
+    return "entry price" if not dates else "typed-in prices where given, else entry price"
 
 
 def manual_positions_block(m: AccountMetrics) -> str:
@@ -164,8 +181,10 @@ def manual_positions_block(m: AccountMetrics) -> str:
     if dip:
         rows, total = "", 0.0
         for p in dip:
-            rows += row(f'{p["symbol"]} dip buys · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}', p["cost"])
-            total += p["cost"]
+            rows += row(f'{p["symbol"]} dip buys · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}'
+                        + (f' · now {p["mark"]:,.2f} ({"+" if p["pnl"] >= 0 else "-"}${abs(p["pnl"]):,.2f})'
+                           if p.get("mark") is not None else ""), p["value"])
+            total += p["value"]
         for pod in pods:
             spent = sum(p["cost"] for p in dip if p.get("pod") == pod.get("bucket"))
             rest = sum(o["usd"] for o in pod.get("resting", []))
@@ -175,12 +194,12 @@ def manual_positions_block(m: AccountMetrics) -> str:
             rows += row(f'Tactical cash · {pod.get("name", "").replace(" dip pod", "")}', cash)
             total += rest + cash
         out += (f'<div class="m"><div class="l">{e(POD1)}</div><div class="n">{money(total)}</div>'
-                f'<div class="b">{rows}</div><p class="note">dip buys at entry price · tactical cash and resting orders are '
+                f'<div class="b">{rows}</div><p class="note">dip buys at {mark_note(dip)} · tactical cash and resting orders are '
                 f'part of the cash balance · state from dipper_pods.json</p></div>')
     if other:
-        rows = "".join(row(f'{p["name"]} · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}', p["cost"]) for p in other)
-        out += (f'<div class="m"><div class="l">Open positions</div><div class="n">{money(sum(p["cost"] for p in other))}</div>'
-                f'<div class="b">{rows}</div><p class="note">typed in by hand, valued at entry price</p></div>')
+        rows = "".join(row(f'{p["name"]} · {p["qty"]:g} @ {p["price"]:,.2f} · opened {p["opened"]}', p["value"]) for p in other)
+        out += (f'<div class="m"><div class="l">Open positions</div><div class="n">{money(sum(p["value"] for p in other))}</div>'
+                f'<div class="b">{rows}</div><p class="note">typed in by hand, valued at {mark_note(other)}</p></div>')
     return out
 
 
@@ -199,7 +218,7 @@ def section(title: str, m: AccountMetrics | None) -> str:
                 f'{manual_positions_block(m)}'
                 f'<div class="m"><div class="l">Cumulative fees paid</div><div class="n">—</div>'
                 f'<p class="note">not available for a manual entry (already inside the realized loss)</p></div>'
-                f'<footer>Manual entry · balance as of {e(m.nav_date or "—")} · not reconciled with broker data'
+                f'<footer>{"Synced read-only from the API" if m.note.startswith("Synced") else "Manual entry"} · balance as of {e(m.nav_date or "—")} · not reconciled with broker data'
                 f'</footer></section>')
     return (f'<section aria-label="{e(title)}"><h1>{e(title)}</h1>'
             f'<div class="m"><div class="l">Deposited</div><div class="n">{money(m.deposited)}</div></div>'

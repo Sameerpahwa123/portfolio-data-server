@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portfolio_mcp.config import load_config  # noqa: E402
+from portfolio_mcp import live  # noqa: E402
 from portfolio_mcp.dashboard import summary_text, write  # noqa: E402
 from portfolio_mcp.metrics import table  # noqa: E402
 from portfolio_mcp.server import setup_logging  # noqa: E402
@@ -24,6 +25,10 @@ def main() -> int:
         for x in r["results"]:
             print(f"refresh {x['account']}: {x['status']}" + (f" ({x['error']})" if x["error"] else ""))
     metrics = service.metrics()
+    prices = live.load()  # live prices incl. pre/after-hours (live_prices.json), if fresh
+    for m in metrics:
+        if not m.is_manual:
+            live.overlay_metrics(m, prices)
     path = write(metrics)
     print("\nRECONCILIATION (IBKR accounts)\n" + table([m for m in metrics if not m.is_manual]))
     print(f"\nDASHBOARD  {path}\n" + summary_text(metrics))
