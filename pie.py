@@ -28,10 +28,21 @@ SLOTS = 8  # categorical slots defined in CSS (fixed order, never cycled)
 POD1 = "Pod 1 → Buy the Dipper"  # group label for every dip-pod slice (dip buys, tactical cash, resting orders)
 SHORT = {"Tactical buy-the-dip cash": "Tactical cash · S&P 500",
          "Tactical buy-the-dip cash (Nasdaq)": "Tactical cash · Nasdaq 100"}
-TACTICAL_CASH = {
-    "Tactical buy-the-dip cash": 500.0,
-    "Tactical buy-the-dip cash (Nasdaq)": 500.0,
-}
+TACTICAL_CASH: dict[str, float] = {}  # dip buying retired 2026-12-24: all cash is one pile
+# Strategy sleeves (qqq_sleeve.json): the sleeve's positions and its uninvested cash are shown together as one group.
+SLEEVE_FILE = Path(__file__).resolve().parent / "qqq_sleeve.json"
+
+
+def load_sleeve() -> dict | None:
+    return json.loads(SLEEVE_FILE.read_text()) if SLEEVE_FILE.exists() else None
+
+
+# Crypto sleeve (crypto_sleeve.json): one slice per coin = its unused allocation + its open manual position.
+CRYPTO_FILE = Path(__file__).resolve().parent / "crypto_sleeve.json"
+
+
+def load_crypto() -> dict | None:
+    return json.loads(CRYPTO_FILE.read_text()) if CRYPTO_FILE.exists() else None
 
 
 def entities(svc: PortfolioService) -> tuple[list[dict], str]:
@@ -56,6 +67,9 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
                                (a.account_id, a.history_to)).fetchone()
             cash += (row["cash"] or 0) if row else 0
     out = sorted(positions.values(), key=lambda p: -abs(p["value"]))
+    sleeve = load_sleeve()
+    sleeve_pos = [p for p in out if sleeve and p["name"] in sleeve.get("symbols", [])]
+    out = [p for p in out if p not in sleeve_pos]
     for p in out:
         pnl = p["value"] - p["invested"]
         p["account"] = ", ".join(sorted(p.pop("accounts")))
@@ -66,9 +80,16 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
     cash += sum(m.current_value for m in manual)
     spent: dict[str, float] = {}  # tactical bucket -> cost of manual positions it paid for
     pod1: list[dict] = []  # Pod 1 slices, appended after Cash so the group sits together
+    crypto = load_crypto()
+    coin_syms = {c["symbol"] for c in crypto["coins"].values()} if crypto else set()
+    held: dict[str, list] = {}  # crypto symbol -> [cost, current value]
     for m in manual:
         for mp in m.positions:
             cash -= mp.cost
+            if mp.symbol in coin_syms:  # shown inside its coin's slice, not on its own
+                h = held.setdefault(mp.symbol, [0.0, 0.0])
+                h[0], h[1] = h[0] + mp.cost, h[1] + mp.value
+                continue
             spent[mp.pod] = spent.get(mp.pod, 0.0) + mp.cost
             (pod1 if mp.pod else out).append({"name": f"{mp.symbol} ({'dip buys' if mp.pod else m.label})", "kind": "MANUAL_POS",
                         "group": POD1 if mp.pod else None,
@@ -103,9 +124,34 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
     pos_cost = sum(spent.values())
     out.append({"name": "Cash", "kind": "CASH", "value": rest, "invested": rest, "account": ", ".join(labels),
                 "detail": detail + (f" − ${pos_cost:,.2f} in manual positions" if pos_cost else "")
-                + f" − ${sum(v for _, v in buckets) + resting:,.2f} set aside for buying dips",
+                + (f" − ${sum(v for _, v in buckets) + resting:,.2f} set aside for buying dips" if buckets or resting else ""),
                 "manual": [(m.label, m.as_of) for m in manual]})
     out += pod1
+    if sleeve:  # sleeve group: its positions (already in the IBKR data) + its cash, carved out of the Cash slice
+        group = sleeve["name"]
+        spent_sleeve = sum(p["invested"] for p in sleeve_pos)
+        cash_slice = next(p for p in out if p["name"] == "Cash")
+        s_cash = min(max(sleeve["start"] - spent_sleeve, 0.0), max(cash_slice["value"], 0.0))
+        cash_slice["value"] -= s_cash
+        cash_slice["invested"] -= s_cash
+        cash_slice["detail"] += f" − ${s_cash:,.2f} sleeve cash ({group})"
+        for p in sleeve_pos:
+            p["group"] = group
+            out.append(p)
+        out.append({"name": "Sleeve cash · QQQ tiered", "kind": "CASH", "value": s_cash, "invested": s_cash,
+                    "group": group, "account": "earmarked from cash",
+                    "detail": f"uninvested sleeve money, plain cash (started ${sleeve['start']:,.0f} on {sleeve['started']})"})
+    if crypto:  # one slice per coin, its unused money carved out of the Cash slice
+        cash_slice = next(p for p in out if p["name"] == "Cash")
+        for coin, c in crypto["coins"].items():
+            cost, val = held.get(c["symbol"], [0.0, 0.0])
+            free = min(max(c["start"] - cost, 0.0), max(cash_slice["value"], 0.0))
+            cash_slice["value"] -= free
+            cash_slice["invested"] -= free
+            cash_slice["detail"] += f" − ${free:,.2f} {coin} money ({crypto['name']})"
+            out.append({"name": f"{coin} · ${c['start']:,.0f} allocated", "kind": "CASH", "value": free + val,
+                        "invested": free + cost, "group": crypto["name"], "account": crypto["account"],
+                        "detail": f"in {coin} ${val:,.2f} · waiting in cash ${free:,.2f}"})
     for name, take in buckets:
         out.append({"name": SHORT.get(name, name), "kind": "CASH", "value": take, "invested": take, "group": POD1,
                     "account": "earmarked from cash", "detail": f"${take:,.2f} kept aside to buy dips"})
@@ -177,12 +223,14 @@ def pie_svg(parts: list[dict], key: str, label: str) -> str:
                        f'<text x="{lx:.1f}" y="{lb["y"] + 12:.1f}" text-anchor="{anchor}" class="val">{lb["val"]}</text>')
     for name, (a0, a1, v) in grp.items():  # thick band just outside the group's slices, labelled inside the pie
         br = r + 12
+        if len(grp) > 1:  # keep neighbouring group bands visibly apart
+            a0, a1 = a0 + 0.02, a1 - 0.02
         x0, y0, x1, y1 = cx + br * math.cos(a0), cy + br * math.sin(a0), cx + br * math.cos(a1), cy + br * math.sin(a1)
         out.append(f'<path d="M{x0:.2f},{y0:.2f} A{br},{br} 0 {1 if a1 - a0 > math.pi else 0} 1 {x1:.2f},{y1:.2f}" '
                    f'class="grp"><title>{e(name)}: ${v:,.2f}</title></path>')
-    note = "".join(f'<text x="{cx}" y="{cy + r + 70}" text-anchor="middle" class="gnote">▬ {e(n)} · ${g[2]:,.2f} '
-                   f'({g[2] / total * 100:.1f}%)</text>' for n, g in grp.items())
-    return (f'<svg class="pie" viewBox="-30 0 580 460" role="group" aria-label="Pie chart: {e(label)}">'
+    note = "".join(f'<text x="{cx}" y="{cy + r + 70 + 20 * j}" text-anchor="middle" class="gnote">▬ {e(n)} · ${g[2]:,.2f} '
+                   f'({g[2] / total * 100:.1f}%)</text>' for j, (n, g) in enumerate(grp.items()))
+    return (f'<svg class="pie" viewBox="-30 0 580 {460 + 20 * max(len(grp) - 1, 0)}" role="group" aria-label="Pie chart: {e(label)}">'
             f'{"".join(paths)}{"".join(out)}{note}</svg>')
 
 
