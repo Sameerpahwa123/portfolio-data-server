@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portfolio_mcp.config import load_config  # noqa: E402
-from portfolio_mcp import live  # noqa: E402
+from portfolio_mcp import countdown, live  # noqa: E402
 from portfolio_mcp.dashboard import summary_text, write  # noqa: E402
 from portfolio_mcp.metrics import table  # noqa: E402
 from portfolio_mcp.server import setup_logging  # noqa: E402
@@ -30,6 +30,7 @@ def main() -> int:
         if not m.is_manual:
             live.overlay_metrics(m, prices)
     path = write(metrics)
+    path.write_text(path.read_text(encoding="utf-8").replace("</body>", countdown.HTML + "</body>", 1), encoding="utf-8")
     print("\nRECONCILIATION (IBKR accounts)\n" + table([m for m in metrics if not m.is_manual]))
     print(f"\nDASHBOARD  {path}\n" + summary_text(metrics))
     dep = sum(m.deposited for m in metrics)

@@ -124,7 +124,7 @@ def live_note() -> str:
             'latest IBKR statement</p>' if s else "")
 
 
-def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
+def positions_block(m: AccountMetrics, per_table: int = 2) -> str:
     """Open positions as a metric-by-holding table (one column per holding, at most per_table per table)."""
     if not m.positions:
         return ""
@@ -140,6 +140,8 @@ def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
             ("Unrealized P&L", lambda p: money(p["unrealized"], True)),
             ("% of money put in", lambda p: pct(p["unrealized_pct"])),
             ("Share of unrealized", lambda p: "—" if p["share_of_unrealized"] is None else f"{p['share_of_unrealized']:.1f}%")]
+    pend = "".join(f" · {p['pending']:g} {html.escape(p['symbol'])} typed in until IBKR's statement arrives"
+                   for p in m.positions if p.get("pending"))
     tables = []
     for i in range(0, len(m.positions), per_table):
         chunk = m.positions[i:i + per_table]
@@ -150,7 +152,7 @@ def positions_block(m: AccountMetrics, per_table: int = 3) -> str:
             + "".join(f'<td>{fn(p)}</td>' for p in chunk) + "</tr>" for name, fn in rows)
         tables.append(f'<table class="pt"><thead><tr><th></th>{head}</tr></thead><tbody>{body}</tbody></table>')
     return (f'<div class="m"><div class="l">Unrealized by holding</div>{"".join(tables)}'
-            f'<p class="note">{"live prices (see bottom)" if any(p.get("live") for p in m.positions) else "as of " + html.escape(m.history_to or "—")} · shares as of {html.escape(m.history_to or "—")} · avg cost includes commissions, so it is your break-even price</p></div>')
+            f'<p class="note">{"live prices (see bottom)" if any(p.get("live") for p in m.positions) else "as of " + html.escape(m.history_to or "—")} · shares as of {html.escape(m.history_to or "—")} · avg cost includes commissions, so it is your break-even price{pend}</p></div>')
 
 
 POD1 = "Pod 1 → Buy the Dipper"

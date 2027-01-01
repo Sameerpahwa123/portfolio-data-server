@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from portfolio_mcp import countdown  # noqa: E402
 from portfolio_mcp import analytics as an  # noqa: E402
 from portfolio_mcp import live  # noqa: E402
 from portfolio_mcp.config import load_config  # noqa: E402
@@ -66,6 +67,16 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
             row = conn.execute("SELECT cash FROM nav WHERE account_id=? AND report_date=?",
                                (a.account_id, a.history_to)).fetchone()
             cash += (row["cash"] or 0) if row else 0
+            for t in svc.pending(a.label, a.history_to):  # typed-in buys the statement does not cover yet
+                p = positions.setdefault(t["symbol"], {"name": t["symbol"], "kind": "STK", "value": 0.0,
+                                                       "invested": 0.0, "qty": 0.0, "accounts": set()})
+                lp = live.live_price(t["symbol"], prices)
+                p["value"] += t["qty"] * (lp if lp is not None else t["price"])
+                p["invested"] += t["cost"]
+                p["qty"] += t["qty"]
+                p["accounts"].add(a.label)
+                p["pending"] = p.get("pending", 0.0) + t["qty"]
+                cash -= t["cost"]
     out = sorted(positions.values(), key=lambda p: -abs(p["value"]))
     sleeve = load_sleeve()
     sleeve_pos = [p for p in out if sleeve and p["name"] in sleeve.get("symbols", [])]
@@ -74,6 +85,8 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
         pnl = p["value"] - p["invested"]
         p["account"] = ", ".join(sorted(p.pop("accounts")))
         p["detail"] = f"{p.pop('qty'):g} shares · unrealized {'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+        if p.get("pending"):
+            p["detail"] += f" · {p['pending']:g} typed in until IBKR's statement arrives"
     # Manual accounts (Capital.com) hold only cash right now, so they are part of the Cash slice.
     manual = svc.config.manual
     ibkr_cash = cash
@@ -131,16 +144,32 @@ def entities(svc: PortfolioService) -> tuple[list[dict], str]:
         group = sleeve["name"]
         spent_sleeve = sum(p["invested"] for p in sleeve_pos)
         cash_slice = next(p for p in out if p["name"] == "Cash")
-        s_cash = min(max(sleeve["start"] - spent_sleeve, 0.0), max(cash_slice["value"], 0.0))
+        # the sleeve lives at IBKR, so it can only claim IBKR cash, never Capital.com's
+        need = max(sleeve["start"] - spent_sleeve, 0.0)
+        parked = []
+        for p in [p for p in out if p["name"] in sleeve.get("parked_in", []) and p["invested"] > 0]:
+            f = min(need / p["invested"], 1.0)  # share of this T-bill ETF that is parked sleeve money, at cost
+            if f <= 0:
+                continue
+            need -= p["invested"] * f
+            parked.append({**p, "name": f"{p['name']} · parked for QQQ", "group": group, "value": p["value"] * f,
+                           "invested": p["invested"] * f, "detail": f"{f * 100:.0f}% of the {p['name']} held · {p['detail']}"})
+            p["value"], p["invested"] = p["value"] * (1 - f), p["invested"] * (1 - f)
+            p["detail"] = f"the {100 - f * 100:.0f}% not parked for QQQ · {p['detail']}"
+            if p["invested"] < 0.005:
+                out.remove(p)
+        s_cash = min(need, max(cash_slice["value"], 0.0), max(ibkr_cash, 0.0))
         cash_slice["value"] -= s_cash
         cash_slice["invested"] -= s_cash
         cash_slice["detail"] += f" − ${s_cash:,.2f} sleeve cash ({group})"
         for p in sleeve_pos:
             p["group"] = group
             out.append(p)
-        out.append({"name": "Sleeve cash · QQQ tiered", "kind": "CASH", "value": s_cash, "invested": s_cash,
-                    "group": group, "account": "earmarked from cash",
-                    "detail": f"uninvested sleeve money, plain cash (started ${sleeve['start']:,.0f} on {sleeve['started']})"})
+        out += parked
+        if s_cash >= 0.005 or not parked:
+            out.append({"name": "Sleeve cash · QQQ tiered", "kind": "CASH", "value": s_cash, "invested": s_cash,
+                        "group": group, "account": "earmarked from cash",
+                        "detail": f"uninvested sleeve money, plain cash (started ${sleeve['start']:,.0f} on {sleeve['started']})"})
     if crypto:  # one slice per coin, its unused money carved out of the Cash slice
         cash_slice = next(p for p in out if p["name"] == "Cash")
         for coin, c in crypto["coins"].items():
@@ -335,7 +364,7 @@ document.querySelectorAll('svg.pie').forEach(svg=>{{
  slices.forEach(s=>{{s.addEventListener('mousemove',ev=>show(s,ev.clientX,ev.clientY));s.addEventListener('mouseleave',hide);
   s.addEventListener('focus',()=>{{const b=s.getBoundingClientRect();show(s,b.left+b.width/2,b.top+b.height/2)}});
   s.addEventListener('blur',hide)}})}});
-</script></body></html>
+</script>{countdown.HTML}</body></html>
 """
 
 

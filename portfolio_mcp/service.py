@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import analytics as an
+from . import pending
 from .config import AccountConfig, Config
 from .db import Database, readonly_query, utcnow
 from .flex import FlexClient, FlexError, save_raw
@@ -217,7 +218,13 @@ class PortfolioService:
                         raise
                     accts = []
                 out = [compute(conn, a.account_id, a.label, self.config.base_currency) for a in accts]
+        for m in out:
+            pending.overlay_metrics(m, self.pending(m.label, m.history_to))
         return out + manual
+
+    def pending(self, label: str, history_to: str | None) -> list[dict[str, Any]]:
+        """Typed-in buys that IBKR's statement does not cover yet (pending_trades.json next to the database)."""
+        return pending.load(self.config.db_path.parent / "pending_trades.json", label, history_to)
 
     def get_accounts(self) -> dict[str, Any]:
         ms = self.metrics()
@@ -238,7 +245,11 @@ class PortfolioService:
                         "their whole net P&L is realized"}
 
     def get_positions(self, account: str = "all") -> dict[str, Any]:
-        return self._read(account, an.positions)
+        r = self._read(account, an.positions)
+        with closing(self.db.connect()) as conn:
+            r["pending_not_in_statement"] = [{"account": a.label, **p} for a in self._accounts(conn, account)
+                                             for p in self.pending(a.label, a.history_to)]
+        return r
 
     def get_trades(self, account: str = "all", start: str | None = None, end: str | None = None,
                    symbol: str | None = None, asset_class: str | None = None) -> dict[str, Any]:
